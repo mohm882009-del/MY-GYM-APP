@@ -1,0 +1,94 @@
+name: Build Wahsh El-Gym APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Check signing secrets
+        id: sign
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "has_signing=true" >> "$GITHUB_OUTPUT"
+            echo "Decoding signing keystore into runner temp directory..."
+            printf '%s' "$KEYSTORE_BASE64" | tr -d '\n\r ' | base64 --decode > "$RUNNER_TEMP/wahsh-release.jks"
+            test -s "$RUNNER_TEMP/wahsh-release.jks"
+          else
+            echo "has_signing=false" >> "$GITHUB_OUTPUT"
+            echo "::warning title=No release keystore configured::Signing secrets are not set yet. Building a temporary debug APK for testing. Add KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD in GitHub Secrets so future updates keep all user data!"
+          fi
+
+      - name: Build Signed Release APK
+        if: steps.sign.outputs.has_signing == 'true'
+        env:
+          KEYSTORE_PATH: ${{ runner.temp }}/wahsh-release.jks
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          VERSION_CODE: ${{ github.run_number }}
+          VERSION_NAME: 2.1.${{ github.run_number }}
+        run: gradle :app:assembleRelease --no-daemon
+
+      - name: Verify Signed Release APK
+        if: steps.sign.outputs.has_signing == 'true'
+        run: |
+          APK="app/build/outputs/apk/release/app-release.apk"
+          test -f "$APK"
+          ls -lh "$APK"
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)
+          "$APKSIGNER" verify --print-certs "$APK" | head -n 10
+
+      - name: Upload Release APK Artifact
+        if: steps.sign.outputs.has_signing == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: wahsh-elgym-release-apk
+          path: app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Build Debug APK (Fallback for first test)
+        if: steps.sign.outputs.has_signing != 'true'
+        env:
+          VERSION_CODE: ${{ github.run_number }}
+          VERSION_NAME: 2.1.${{ github.run_number }}-debug
+        run: gradle :app:assembleDebug --no-daemon
+
+      - name: Upload Debug APK Artifact
+        if: steps.sign.outputs.has_signing != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: wahsh-elgym-debug-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/wahsh-release.jks"
